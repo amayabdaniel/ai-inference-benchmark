@@ -1,22 +1,32 @@
 # STATUS
 
-**Last updated:** 2026-09-22
+**Last updated:** 2026-12-14
 **Recommendation:** Maintain with fixes; ship no new features until one of the trigger conditions below fires.
 
 ## What this repo is today
 
-- One stdlib-only Python script (`scripts/run_benchmark.py`, 389 lines)
+- One stdlib-only Python script (`scripts/run_benchmark.py`, 447 lines)
   that hits any OpenAI-compatible `/v1/chat/completions` endpoint and
   emits a JSON summary with latency percentiles, throughput,
   cost-per-1K-tokens, and per-request raw data.
-- One test file (`scripts/test_run_benchmark.py`, 11 cases,
+- One test file (`scripts/test_run_benchmark.py`, 19 cases,
   stdlib `unittest`) covering the two security-critical helpers
   introduced 2026-09-19: `safe_filename_segment` (with a containment
   property test across 7 evil inputs) and the `MAX_RESPONSE_BYTES`
   response-body cap in `make_request` (with a mocked-oversize failure
   case and a small-body positive companion).
-- One README describing the intended matrix and workload profiles,
-  plus a mock-result JSON in `results/`.
+- A second test file (`scripts/test_readme_claims.py`, 9 cases, added
+  2026-12-14) that pins the README against the code: the unique and
+  total prompt counts, the test-case count, the absence of device
+  telemetry, and the disclosure that `results/` is gitignored. Added
+  after an outside reader believed the README's description of a
+  ShareGPT corpus and thermal-throttling guards, neither of which
+  exists — see below.
+- One README describing both what the script does and what the matrix
+  is *designed* to do, with every claim marked `[implemented]` or
+  `[designed, not implemented]`. Note for anyone reading a local
+  checkout: the mock-result JSON under `results/` is **not** in the
+  repository — `results/` is gitignored.
 - No `requirements.txt` / `pyproject.toml` / `setup.py` — the
   stdlib-only property is enforced by convention, not by tooling.
 
@@ -66,11 +76,50 @@ Do work here only when at least one of these fires:
 5. **The stdlib-only property is broken.** If a future contributor
    adds a third-party import, the fix is either revert or add the
    corresponding pin AND a justification comment in the module docstring.
+6. **A README claim stops matching the code.** Added 2026-12-14 after
+   the drift below. `test_readme_claims.py` now catches the
+   mechanically-checkable half automatically; the rest (the designed
+   matrix, the workload prose) is marked in the README rather than
+   asserted, because a brittle guard on prose fails for the wrong
+   reasons and gets deleted.
 
 If none of the above fires, this repo is idle by design. It has been
 cold for months at a time and that is fine — a benchmark script's
 value is in the property that it hasn't changed, not in commit
 cadence.
+
+## Drift found 2026-12-14 — the README described a repo that does not exist
+
+The README was written in the present tense for a project that was mostly
+designed rather than built, and the overstatement was **believed by an
+outside reader**: a research report describing this project credited it
+with a ShareGPT prompt corpus, thermal-throttling guards and published
+open data. All three came from the README. What the code has:
+
+| README said | Code has |
+|---|---|
+| "100 prompts from ShareGPT (real user conversations)" | 15 entries in three hardcoded pools, **11 unique** — the long pool is one prompt five times, all hand-written |
+| "Monitor for thermal throttling (GPU temp >80C invalidates run)" | no temperature read anywhere. The only `temperature` in the script is the sampling parameter in the request body |
+| "Report mean, p50, p95, p99, and standard deviation" | no `statistics.stdev` call exists |
+| "Each configuration runs 3 times (cold start runs 5 times)" | one run per invocation; no repetition logic and no cold-start workload |
+| "Discard first 10 requests as warmup" | 5 requests, latency workload only; throughput and sustained have none |
+| "GPU memory usage / GPU utilization" as measured metrics | no telemetry source of any kind |
+| 5 workload profiles | 3 (`latency`, `throughput`, `sustained`); cold-start and multi-model do not exist |
+| throughput "50 concurrent users, 500 total requests" | those are the *function* defaults and unreachable from the CLI, which defaults to 10 and 100 |
+| sustained "10 concurrent users for 10 minutes" | `min(--concurrency, 10)` for `--duration-minutes`, default **2** minutes |
+| "Results are published in `results/` as CSV and JSON. Analysis with charts is in `analysis/`." | `results/` is gitignored, there is no CSV writer, and `analysis/` holds no tracked file |
+
+Two lessons worth keeping:
+
+1. **The only caveat was an HTML comment.** `<!-- Results will be added
+   after benchmark runs -->` does not render on GitHub, so the rendered
+   page asserted open data with nothing qualifying it. A caveat a reader
+   cannot see is not a caveat.
+2. **`STATUS.md` was honest and nobody read it.** This file already said
+   the results table was "aspirational" and that `run_matrix.py` did not
+   exist. That did not help, because the README is the public face and a
+   reader has no reason to look for a second file that contradicts it.
+   Fix the document people actually read.
 
 ## Related repos
 

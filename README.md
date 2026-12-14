@@ -14,31 +14,58 @@ Every team choosing an inference stack googles for benchmark data and finds:
 - No multi-tenant or multi-model scenarios
 - Not reproducible
 
-This benchmark is:
-- **Reproducible** — Terraform spins up each GPU, runs the benchmark, tears down
-- **Comprehensive** — same model across multiple GPUs, engines, and quantization levels
-- **Cost-aware** — measures cost per token, not just tokens per second
-- **Production-realistic** — includes cold start, concurrent users, multi-model, and sustained load
-- **Open data** — raw results in CSV/JSON, analysis notebooks, all code public
+**Status, so the rest of this document reads honestly:** the measurement script is
+real and tested; the matrix is designed and not yet run. No benchmark result has
+been published from this repository. Everything below is marked **[implemented]**
+or **[designed, not implemented]**, and `STATUS.md` carries the same split in more
+detail.
+
+What exists today:
+- **Cost-aware [implemented]** — cost per 1K tokens and tokens per dollar are
+  computed from a supplied GPU hourly rate, not just tokens per second.
+- **Dependency-free [implemented]** — stdlib-only, so there is no environment to
+  bootstrap before a measurement.
+- **Concurrency-aware [implemented]** — sequential, concurrent and sustained
+  workloads, with per-request raw data kept in the output.
+
+What is designed and not built:
+- **Reproducible provisioning [designed]** — the Terraform lives in
+  [gpu-lab](https://github.com/amayabdaniel/gpu-lab) and is invoked by hand; there
+  is no automated spin-up → run → tear-down path in this repo.
+- **Comprehensive matrix [designed]** — one configuration per invocation; no
+  matrix driver (see Test matrix below).
+- **Open data [designed]** — `results/` is gitignored (it holds local run
+  artifacts); there are no published CSVs and no analysis notebooks in the repo.
 
 ## What we measure
 
 ### Per-configuration metrics
 
-| Metric | Unit | Why it matters |
-|---|---|---|
-| Tokens per second (generation) | tok/s | Raw speed |
-| Time to first token (TTFT) | ms | User-perceived latency |
-| Time per output token (TPOT) | ms | Streaming smoothness |
-| End-to-end latency (p50/p95/p99) | ms | SLO planning |
-| GPU memory usage | GB | Determines which GPU fits |
-| GPU utilization | % | Are you wasting capacity? |
-| Cost per 1K tokens | $ | The number that matters for business |
-| Tokens per dollar | tok/$ | Efficiency for comparison |
-| Cold start time | s | Model loading latency |
-| Max concurrent users before degradation | count | Scaling limits |
+A metric is **emitted** only if it appears in the output JSON. The script talks to
+an OpenAI-compatible HTTP endpoint and nothing else — it reads no GPU telemetry, so
+every device-side metric below is unimplemented rather than merely unmeasured.
 
-### Test matrix
+| Metric | Unit | Why it matters | Status |
+|---|---|---|---|
+| Tokens per second (generation) | tok/s | Raw speed | emitted |
+| Time to first token (TTFT) | ms | User-perceived latency | emitted (p50/p95/p99) |
+| Time per output token (TPOT) | ms | Streaming smoothness | emitted (p50) |
+| End-to-end latency (p50/p95/p99) | ms | SLO planning | emitted |
+| Cost per 1K tokens | $ | The number that matters for business | emitted, from `--gpu-rate` |
+| Tokens per dollar | tok/$ | Efficiency for comparison | emitted |
+| Error rate | % | Whether the run is worth reading at all | emitted |
+| GPU memory usage | GB | Determines which GPU fits | **not implemented** — no telemetry source |
+| GPU utilization | % | Are you wasting capacity? | **not implemented** — no telemetry source |
+| GPU power / energy per token | W, J/tok | Efficiency on a power-limited box | **not implemented** |
+| Cold start time | s | Model loading latency | **not implemented** — no cold-start workload |
+| Max concurrent users before degradation | count | Scaling limits | **not implemented** — the sweep that would find it is manual |
+
+### Test matrix — designed, not implemented
+
+None of the following has been run. There is no matrix driver: `run_benchmark.py`
+measures one configuration per invocation, and the sweep below would be a manual
+loop over it. GPU hourly rates are the list prices used for the cost arithmetic and
+go stale; pass the real one with `--gpu-rate`.
 
 **Models:**
 - Qwen3 8B (small, fast)
@@ -70,46 +97,72 @@ This benchmark is:
 
 ### Workload profiles
 
-Each benchmark runs 3 workload profiles to simulate real usage:
+`--workload` accepts `latency`, `throughput`, `sustained` or `all`. The figures
+given are the CLI defaults, not the function defaults — some of the latter are
+unreachable from the command line.
 
-**1. Single-user latency test**
-- 100 sequential requests
-- 256 prompt tokens, 128 completion tokens
-- Measures: TTFT, TPOT, e2e latency percentiles
+**1. Single-user latency test [implemented]**
+- `--num-requests` sequential requests, default 100
+- 5 warmup requests first, discarded; they are not counted in the output
+- Prompts drawn from the short and medium pools, cycled
+- Measures: TTFT, TPOT and e2e latency percentiles
 
-**2. Throughput test**
-- 50 concurrent users, 500 total requests
-- Mixed prompt sizes (64-1024 tokens)
-- Measures: tokens/sec, GPU utilization, max throughput
+**2. Throughput test [implemented]**
+- `--concurrency` workers over `--num-requests` total, defaults 10 and 100
+- Prompts cycled across all three pools
+- No warmup
+- Measures: tokens/sec, aggregate throughput, error rate
 
-**3. Sustained load test**
-- 10 concurrent users for 10 minutes
-- Realistic prompt distribution
-- Measures: latency stability, memory growth, degradation over time
+**3. Sustained load test [implemented]**
+- `min(--concurrency, 10)` workers for `--duration-minutes`, default 2 minutes
+- No warmup
+- Measures: latency stability and error rate over time. It does **not** measure
+  memory growth — that needs device telemetry this script does not collect.
 
-**4. Cold start test**
-- Time from `docker run` to first successful inference
-- 5 repetitions per configuration
-- Measures: model load time, first TTFT
+**4. Cold start test [designed, not implemented]**
+- Time from `docker run` to first successful inference, 5 repetitions
+- There is no such workload in the script and no container lifecycle control.
 
-**5. Multi-model test** (when GPU allows)
-- 2 models sharing one GPU
-- Alternating requests between models
-- Measures: per-model degradation, cross-model interference
+**5. Multi-model test [designed, not implemented]**
+- 2 models sharing one GPU, alternating requests
+- The script takes a single `--model` and has no cross-model interference logic.
 
 ### Prompt dataset
 
-We use a fixed prompt dataset for reproducibility:
-- 100 prompts from ShareGPT (real user conversations)
-- Bucketed by length: short (64 tok), medium (256 tok), long (1024 tok)
-- Same prompts across all configurations
+**What the script actually uses:** 15 entries across three hardcoded pools
+(`PROMPTS_SHORT`, `PROMPTS_MEDIUM`, `PROMPTS_LONG`) in `run_benchmark.py`, of which
+**11 are unique** — the long pool is one prompt repeated five times. They are
+hand-written English prompts about programming and systems topics, not sampled
+conversations, and the bucket names describe intent rather than a measured token
+count. `test_readme_claims.py` pins that count against this paragraph, because the
+previous wording claimed a corpus that does not exist and an outside reader
+reasonably believed it.
 
-### Statistical rigor
+**Designed, not implemented:** a fixed corpus of ~100 real conversations
+(ShareGPT-style) bucketed by measured token length, pinned by content hash so a run
+manifest can name the exact corpus it used. This is the single change that would
+make cross-configuration comparisons defensible, and it is the first thing to build
+before any sweep.
 
-- Each configuration runs 3 times (cold start runs 5 times)
-- Report mean, p50, p95, p99, and standard deviation
-- Discard first 10 requests as warmup
-- Monitor for thermal throttling (GPU temp >80C invalidates run)
+### Statistical rigor — mostly designed, not implemented
+
+Stated plainly because a benchmark that overstates its own rigour is worse than one
+that states none:
+
+| Practice | Status |
+|---|---|
+| p50 / p95 / p99 of TTFT and e2e latency | **implemented** |
+| Per-request raw data retained in the output JSON | **implemented** |
+| Warmup discarded | **partially** — 5 requests, latency workload only; the throughput and sustained workloads have none |
+| Repetitions per configuration | **not implemented** — one run per invocation; repeating is manual and nothing aggregates across runs |
+| Standard deviation | **not implemented** — no `statistics.stdev` call anywhere |
+| Confidence intervals on p95/p99 | **not implemented** |
+| Thermal-throttling guard (invalidate a run above a temperature) | **not implemented** — no temperature is read. The only `temperature` in the script is the sampling parameter in the request body |
+| Randomised run order | **not implemented** |
+
+Until the repetition and interval work lands, a single number out of this script is
+one sample, and differences between configurations should not be reported as
+findings.
 
 ## Running the benchmark
 
@@ -160,10 +213,11 @@ drafts are not yet in the repo — for a full sweep, invoke
 ### Running tests
 
 The security-critical helpers in `run_benchmark.py` are covered by
-`scripts/test_run_benchmark.py` (11 cases, stdlib `unittest`):
+`scripts/test_run_benchmark.py` (19 cases, stdlib `unittest`):
 
 ```bash
 python3 -m unittest scripts.test_run_benchmark -v
+python3 -m unittest scripts.test_readme_claims -v
 ```
 
 The suite pins the filename-sanitiser containment property (arbitrary
@@ -179,10 +233,18 @@ cd ../gpu-lab && make model-bench-down
 
 ## Results
 
-Results are published in `results/` as CSV and JSON.
-Analysis with charts is in `analysis/`.
+**No benchmark result has been published from this repository.**
 
-<!-- Results will be added after benchmark runs -->
+`results/` is in `.gitignore` — it holds local run artifacts, and the JSON written
+there stays on the machine that produced it. There is no CSV writer and no
+`analysis/` directory. Earlier wording here promised published CSVs and charts; the
+only caveat was an HTML comment, which GitHub does not render, so the rendered page
+asserted open data that was not there.
+
+Before a result from this script is worth publishing it needs, in order: the fixed
+prompt corpus, repetitions with intervals, and device telemetry (power, clocks,
+temperature, throttle reasons) so a number can be read against the thermal state
+that produced it.
 
 ## Related projects
 
