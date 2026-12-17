@@ -13,8 +13,11 @@ Or from the scripts/ directory:
     python3 -m unittest test_run_benchmark -v
 """
 
+import contextlib
 import importlib.util
+import io
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -494,6 +497,186 @@ class AggregateResultsTpotFilterTests(unittest.TestCase):
         # error_rate across every historic dashboard.
         self.assertEqual(bench.error_count, 0)
         self.assertEqual(bench.error_rate, 0)
+
+
+class ThroughputDenominatorTests(unittest.TestCase):
+    # aggregate_results derived its throughput denominator from
+    # `sum(r.total_ms for r in successful) / 1000` — the sum of
+    # per-request LATENCIES, not elapsed time. For the sequential
+    # latency workload those are approximately equal. For the two
+    # CONCURRENT workloads the sum is the elapsed time multiplied by
+    # however many requests were in flight, so every throughput and
+    # cost figure was off by exactly the concurrency factor.
+    #
+    # The number the metric needed was already being measured.
+    # run_throughput_test and run_sustained_test each computed
+    # `duration = time.perf_counter() - start` and assigned it to
+    # bench.duration_seconds ONE LINE AFTER aggregate_results had
+    # already divided by the wrong thing. Right value, right object,
+    # one line too late.
+    #
+    # These cases are not a defensive belt. The understatement was
+    # live in every concurrent run this repo has ever recorded, and
+    # throughput is the metric the README's whole comparison argument
+    # rests on.
+
+    def _mk(self, n, total_ms=1000.0, completion_tokens=100):
+        out = []
+        for _ in range(n):
+            r = rb.RequestResult()
+            r.success = True
+            r.total_ms = total_ms
+            r.ttft_ms = 50.0
+            r.tpot_ms = 10.0
+            r.completion_tokens = completion_tokens
+            r.total_tokens = completion_tokens + 10
+            out.append(r)
+        return out
+
+    def test_concurrent_throughput_uses_wall_clock_not_sum_of_latencies(self):
+        # 500 requests, each 1000 ms, 100 completion tokens, concurrency
+        # 50. Sum of latencies is 500 s; true elapsed is 10 s. The
+        # correct answer is 500*100/10 = 5000 tok/s. The pre-fix answer
+        # was 100 tok/s.
+        results = self._mk(500)
+        bench = rb.aggregate_results(results, "throughput", 50,
+                                     wall_clock_sec=10.0)
+        self.assertEqual(
+            bench.tokens_per_second, 5000.0,
+            "throughput must divide completion tokens by ELAPSED time; "
+            f"got {bench.tokens_per_second}, which is what the sum of "
+            "per-request latencies yields",
+        )
+        self.assertEqual(bench.requests_per_second, 50.0)
+
+    def test_reported_duration_is_the_denominator_that_was_used(self):
+        # The old code reported duration_seconds and divided by
+        # something else. Pinning them equal is what stops the two from
+        # drifting apart again, which is the condition under which this
+        # bug was invisible: the right number was printed beside the
+        # wrong one.
+        results = self._mk(100)
+        bench = rb.aggregate_results(results, "throughput", 10,
+                                     wall_clock_sec=4.0)
+        self.assertEqual(bench.duration_seconds, 4.0)
+        self.assertEqual(
+            bench.tokens_per_second,
+            round(100 * 100 / bench.duration_seconds, 1),
+            "tokens_per_second must be recomputable from the duration "
+            "the same result reports",
+        )
+
+    def test_cost_metrics_follow_the_corrected_throughput(self):
+        # cost_per_1k_tokens is derived from tokens_per_second, so the
+        # pre-fix understatement OVERSTATED cost by the same factor —
+        # the direction that makes a configuration look worse than it
+        # is, which is the direction this repo's comparisons act on.
+        results = self._mk(500)
+        bench = rb.aggregate_results(results, "throughput", 50,
+                                     wall_clock_sec=10.0)
+        rb.add_cost_metrics(bench, 0.80)
+        self.assertEqual(bench.cost_per_1k_tokens,
+                         round((0.80 / (5000.0 * 3600)) * 1000, 6))
+        self.assertEqual(bench.tokens_per_dollar,
+                         round(5000.0 * 3600 / 0.80))
+
+    def test_missing_clock_at_concurrency_above_one_warns(self):
+        # The fallback still produces a number, because a caller with no
+        # clock is better served by a flagged figure than by a crash.
+        # It must SAY the figure is wrong and by roughly how much — a
+        # silent fallback is the state this bug lived in.
+        results = self._mk(50)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rb.aggregate_results(results, "throughput", 50)
+        out = buf.getvalue()
+        self.assertIn("WARNING", out)
+        self.assertIn("50x", out, "the warning must name the factor")
+
+    def test_missing_clock_at_concurrency_one_does_not_warn(self):
+        # Deliberately-green sibling of the case above. At concurrency 1
+        # the sum of latencies IS the sequential approximation, so a
+        # warning there would be noise the next reader silences.
+        results = self._mk(50)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rb.aggregate_results(results, "latency", 1)
+        self.assertNotIn("WARNING", buf.getvalue())
+
+    def test_run_that_failed_entirely_still_reports_its_duration(self):
+        # The early return for "no successful requests" built a bare
+        # BenchmarkResult, so a total outage reported 0 s elapsed, 0
+        # requests and concurrency 0 — indistinguishable from a run that
+        # never started. The error_rate of 1.0 was the only signal, and
+        # it is the same 1.0 either way.
+        failed = []
+        for _ in range(10):
+            r = rb.RequestResult()
+            r.success = False
+            r.total_ms = 5000.0
+            failed.append(r)
+        bench = rb.aggregate_results(failed, "throughput", 50,
+                                     wall_clock_sec=7.5)
+        self.assertEqual(bench.duration_seconds, 7.5)
+        self.assertEqual(bench.num_requests, 10)
+        self.assertEqual(bench.concurrency, 50)
+        self.assertEqual(bench.error_rate, 1.0)
+
+
+class AggregateCallSiteTests(unittest.TestCase):
+    # Structural net. The three behavioural cases above pin the
+    # function; this pins the CALLERS, because the defect was not in
+    # aggregate_results' arithmetic — the arithmetic was fine for the
+    # input it was given. It was that two of the three callers had the
+    # elapsed time and did not pass it. A fourth workload driver added
+    # later would reintroduce the bug with every behavioural test still
+    # green.
+    #
+    # Keyed on the call token rather than on a vocabulary of workload
+    # names, so renaming a workload does not quietly shrink what this
+    # measures.
+
+    def test_every_aggregate_results_call_passes_a_wall_clock(self):
+        source = Path(_HERE, "run_benchmark.py").read_text(encoding="utf-8")
+        # Calls can wrap, so join continuation lines before matching.
+        flat = re.sub(r"\s*\n\s*", " ", source)
+        calls = re.findall(r"aggregate_results\((?!results: list)[^)]*\)", flat)
+        self.assertGreater(
+            len(calls), 0,
+            "found no aggregate_results call sites — this guard would "
+            "pass by measuring nothing",
+        )
+        self.assertEqual(
+            len(calls), 3,
+            f"expected the three workload drivers to call "
+            f"aggregate_results; found {len(calls)}: {calls}. A new "
+            f"driver must pass wall_clock_sec and be counted here.",
+        )
+        for call in calls:
+            self.assertIn(
+                "wall_clock_sec", call,
+                f"call site without an elapsed-time argument: {call}. "
+                f"Without it the throughput metrics are understated by "
+                f"the concurrency factor.",
+            )
+
+    def test_no_caller_assigns_duration_seconds_after_aggregation(self):
+        # Both concurrent drivers used to set bench.duration_seconds
+        # after the fact, which is how the reported duration and the
+        # denominator came apart. aggregate_results owns the field now.
+        source = Path(_HERE, "run_benchmark.py").read_text(encoding="utf-8")
+        offenders = [
+            line.strip()
+            for line in source.splitlines()
+            if re.search(r"\.duration_seconds\s*=", line)
+            and "duration_seconds=" not in line.replace(".duration_seconds=", "")
+        ]
+        self.assertEqual(
+            offenders, [],
+            f"duration_seconds is assigned outside aggregate_results: "
+            f"{offenders}. The reported elapsed time and the figure the "
+            f"throughput was divided by must be the same value.",
+        )
 
 
 if __name__ == "__main__":

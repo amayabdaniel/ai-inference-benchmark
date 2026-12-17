@@ -9,13 +9,13 @@
   that hits any OpenAI-compatible `/v1/chat/completions` endpoint and
   emits a JSON summary with latency percentiles, throughput,
   cost-per-1K-tokens, and per-request raw data.
-- One test file (`scripts/test_run_benchmark.py`, 19 cases,
+- One test file (`scripts/test_run_benchmark.py`, 27 cases,
   stdlib `unittest`) covering the two security-critical helpers
   introduced 2026-09-19: `safe_filename_segment` (with a containment
   property test across 7 evil inputs) and the `MAX_RESPONSE_BYTES`
   response-body cap in `make_request` (with a mocked-oversize failure
   case and a small-body positive companion).
-- A second test file (`scripts/test_readme_claims.py`, 9 cases, added
+- A second test file (`scripts/test_readme_claims.py`, 10 cases, added
   2026-12-14) that pins the README against the code: the unique and
   total prompt counts, the test-case count, the absence of device
   telemetry, and the disclosure that `results/` is gitignored. Added
@@ -120,6 +120,58 @@ Two lessons worth keeping:
    exist. That did not help, because the README is the public face and a
    reader has no reason to look for a second file that contradicts it.
    Fix the document people actually read.
+
+## Defect found 2026-12-17 — every concurrent throughput figure was wrong
+
+`aggregate_results` derived its throughput denominator from
+`sum(r.total_ms for r in successful) / 1000` — the sum of per-request
+**latencies**, not elapsed time. For the sequential `latency` workload
+those are approximately equal. For `throughput` and `sustained`, both
+concurrent, the sum is the elapsed time multiplied by however many
+requests were in flight. Measured on a synthetic 500-request run at
+concurrency 50, each request 1000 ms with 100 completion tokens, against
+a true wall clock of 10.0 s:
+
+| metric | reported | true | error |
+|--------|----------|------|-------|
+| `tokens_per_second` | 100.0 | 5000.0 | 50x low |
+| `requests_per_second` | 1.0 | 50.0 | 50x low |
+| `cost_per_1k_tokens` | 0.002222 | 0.000044 | **50x high** |
+| `tokens_per_dollar` | 450000 | 22500000 | 50x low |
+
+Both concurrent drivers already measured the elapsed time. Each computed
+`duration = time.perf_counter() - start` and assigned it to
+`bench.duration_seconds` one line *after* `aggregate_results` had
+divided by the wrong thing. The right number was in hand, measured, and
+stored on the same object — it arrived one line too late to be used, and
+was then printed beside the figure it contradicted.
+
+**Any throughput or cost figure this tool produced for a concurrent
+workload before 2026-12-17 is wrong by its concurrency factor and is not
+comparable with figures produced after.** Latency percentiles (`ttft_*`,
+`e2e_*`, `tpot_p50_ms`) are computed per request and are unaffected.
+
+Two lessons, both about where the guard went rather than what it checks:
+
+1. **The defect was in the callers, not in the arithmetic.**
+   `aggregate_results` computed the right answer for the input it was
+   handed. Two of its three callers had the elapsed time and did not
+   pass it. So two of the new cases are structural — every
+   `aggregate_results` call site must pass `wall_clock_sec`, and no
+   caller may assign `duration_seconds` afterwards — because a fourth
+   workload driver would otherwise reintroduce the bug with every
+   behavioural case still green.
+2. **The count guard checked one of the two documents it was written
+   for.** `ReadmeTestCountClaim`'s own docstring opened with "both the
+   README and STATUS.md said 11 for a 19-case suite", and it only ever
+   read the README. Growing the suite from 19 to 27 turned the README
+   claim red and left line 12 of this file saying 19. It now checks both
+   documents, both test files, and — the part that matters more than any
+   row — refuses to let a count worded past its regex sit in a document
+   looking verified. The first version of that widened pattern anchored
+   on a parenthesis after the filename, matched the README and skipped
+   every claim here, where the parenthesis is on the other side; the
+   completeness row is what reported it.
 
 ## Related repos
 

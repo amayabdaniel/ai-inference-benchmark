@@ -213,7 +213,7 @@ drafts are not yet in the repo — for a full sweep, invoke
 ### Running tests
 
 The security-critical helpers in `run_benchmark.py` are covered by
-`scripts/test_run_benchmark.py` (19 cases, stdlib `unittest`):
+`scripts/test_run_benchmark.py` (27 cases, stdlib `unittest`):
 
 ```bash
 python3 -m unittest scripts.test_run_benchmark -v
@@ -221,9 +221,40 @@ python3 -m unittest scripts.test_readme_claims -v
 ```
 
 The suite pins the filename-sanitiser containment property (arbitrary
-`--model` / `--engine` / `--gpu-type` values cannot escape `--output`)
-and the response-body cap (a rogue endpoint returning >8 MiB is
-refused, not silently truncated).
+`--model` / `--engine` / `--gpu-type` values cannot escape `--output`),
+the response-body cap (a rogue endpoint returning >8 MiB is refused, not
+silently truncated), and the throughput denominator.
+
+That last group was added 2026-12-17 against a live defect.
+`aggregate_results` derived `tokens_per_second` and
+`requests_per_second` from `sum(r.total_ms) / 1000` — the sum of
+per-request *latencies*. For the sequential latency workload that is
+approximately the elapsed time; for the two **concurrent** workloads it
+is the elapsed time multiplied by however many requests were in flight,
+so throughput was understated and `cost_per_1k_tokens` overstated by
+exactly the concurrency factor. Measured on a synthetic 500-request run
+at concurrency 50 against a true wall clock of 10.0 s:
+
+| metric | reported | true | error |
+|--------|----------|------|-------|
+| `tokens_per_second` | 100.0 | 5000.0 | 50x low |
+| `requests_per_second` | 1.0 | 50.0 | 50x low |
+| `cost_per_1k_tokens` | 0.002222 | 0.000044 | **50x high** |
+| `tokens_per_dollar` | 450000 | 22500000 | 50x low |
+
+Both concurrent drivers already measured the elapsed time and assigned
+it to `duration_seconds` one line *after* the division had happened, so
+the correct denominator was on the same object the whole time. Two of
+the new cases are structural rather than behavioural: every
+`aggregate_results` call site must pass `wall_clock_sec`, and no caller
+may assign `duration_seconds` afterwards — the defect was in the
+callers, not in the arithmetic, and a fourth workload driver would
+reintroduce it with every behavioural case still green.
+
+**Any throughput or cost figure recorded by this tool before
+2026-12-17 from a concurrent workload is wrong by its concurrency
+factor and is not comparable with figures recorded after it.** Latency
+percentiles are unaffected.
 
 ### Tear down
 

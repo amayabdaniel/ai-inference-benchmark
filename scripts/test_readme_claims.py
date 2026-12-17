@@ -147,24 +147,83 @@ class ReadmePromptCorpusClaim(unittest.TestCase):
 
 
 class ReadmeTestCountClaim(unittest.TestCase):
-    """A stale count is how both the README and STATUS.md said 11 for a 19-case suite."""
+    """A stale count is how both the README and STATUS.md said 11 for a 19-case suite.
 
-    def _actual_case_count(self):
-        src = (REPO / "scripts" / "test_run_benchmark.py").read_text()
+    Both. That sentence was already in this docstring and the guard below
+    only ever read the README, so STATUS.md kept its own copy of the
+    number with nothing watching it. Found 2026-12-17 when a suite going
+    from 19 cases to 27 turned the README claim red and left STATUS.md:12
+    saying 19 -- the drift the guard was written for, recurring in the
+    file the guard's own docstring names.
+
+    Both documents are checked now, and both of the two test files'
+    counts, in both documents. The closure at the end is the part that
+    matters more than any individual row: every `<n> cases` phrase in
+    either document must have been matched and verified by the pattern
+    below. A claim worded differently enough to escape the regex is a
+    claim this guard silently stops making.
+    """
+
+    DOCS = ("README.md", "STATUS.md")
+    # <test_x.py> ... <n> cases, on one line. Paren-agnostic on purpose:
+    # the README writes "`test_x.py` (27 cases," and STATUS.md writes
+    # "(`scripts/test_x.py`, 19 cases," -- the parenthesis is on the
+    # other side of the filename. The first version of this pattern
+    # anchored on "(" after the name, matched the README and skipped
+    # every claim in STATUS.md, which is the same blind spot one layer
+    # up from the one being fixed. The completeness row below is what
+    # reported it.
+    CLAIM_RE = re.compile(r"(test_[a-z_]+)\.py`?[^\n]{0,30}?(\d+) cases")
+    ANY_COUNT_RE = re.compile(r"\b(\d+) cases\b")
+
+    def _actual_case_count(self, module):
+        src = (REPO / "scripts" / f"{module}.py").read_text()
         return len(re.findall(r"^\s{4}def test", src, re.M))
 
-    def test_readme_case_count_matches_the_suite(self):
-        actual = self._actual_case_count()
-        self.assertGreater(actual, 0, "found no test methods -- the counter is wrong")
-
-        readme = README.read_text()
-        m = re.search(r"test_run_benchmark\.py` \((\d+) cases", readme)
-        self.assertIsNotNone(m, "README no longer states the case count")
-        self.assertEqual(
-            int(m.group(1)),
-            actual,
-            f"README says {m.group(1)} cases, the suite has {actual}",
+    def test_every_stated_case_count_matches_its_suite(self):
+        checked = 0
+        for doc in self.DOCS:
+            text = (REPO / doc).read_text()
+            for module, claimed in self.CLAIM_RE.findall(text):
+                actual = self._actual_case_count(module)
+                self.assertGreater(
+                    actual, 0,
+                    f"{doc} states a count for {module}.py but no test "
+                    f"methods were found in it -- the counter is wrong, "
+                    f"not the document",
+                )
+                self.assertEqual(
+                    int(claimed), actual,
+                    f"{doc} says {claimed} cases for {module}.py, "
+                    f"the suite has {actual}",
+                )
+                checked += 1
+        # Floor: the README's claim about test_run_benchmark is the one
+        # that already existed, so zero checks means the pattern broke
+        # rather than that the documents went quiet.
+        self.assertGreater(
+            checked, 0,
+            "verified no case counts at all -- CLAIM_RE no longer matches "
+            "the way these documents state them",
         )
+
+    def test_no_stated_case_count_escapes_the_pattern(self):
+        # Completeness, not membership. The row above verifies what it
+        # can parse; this one refuses to let an unparsed claim sit in a
+        # document looking verified. Same shape as the awk-vs-yq
+        # cross-check in aigov's wiring guard.
+        for doc in self.DOCS:
+            text = (REPO / doc).read_text()
+            all_counts = set(self.ANY_COUNT_RE.findall(text))
+            matched = {claimed for _, claimed in self.CLAIM_RE.findall(text)}
+            unmatched = all_counts - matched
+            self.assertEqual(
+                unmatched, set(),
+                f"{doc} states case count(s) {sorted(unmatched)} in a form "
+                f"CLAIM_RE does not parse, so nothing verifies them. Reword "
+                f"the claim as `test_<name>.py` (<n> cases ...) or widen the "
+                f"pattern -- do not leave the number unchecked.",
+            )
 
 
 class NoDeviceTelemetryClaim(unittest.TestCase):
